@@ -4,11 +4,12 @@ import { mkdir } from 'node:fs/promises';
 import net from 'node:net';
 import process from 'node:process';
 
-import { buildCookieMap, formatCookieHeader, hasRequiredCookies } from './cookie-store.js';
+import { buildCookieMap, hasRequiredCookies } from './cookie-store.js';
 import { resolveChromeProfileDir } from './paths.js';
 import type { LogFn } from './types.js';
 
-import { NOTEBOOKLM_URL, USER_AGENT, isNotebookLMAppUrl } from './constants.js';
+import { NOTEBOOKLM_URL } from './constants.js';
+import { SessionError, checkSession, type SessionState } from './session.js';
 
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -216,49 +217,6 @@ class CdpConnection {
  * Validates cookies by fetching NotebookLM and checking for the "SNlM0e" session token
  * in the HTML response. This confirms the cookies grant authenticated access.
  */
-async function validateNotebookLMSession(
-    cookieMap: Record<string, string>,
-    signal?: AbortSignal,
-): Promise<void> {
-    const cookieHeader = formatCookieHeader(cookieMap);
-    // Use redirect: 'manual' to detect login redirects.
-    // If NotebookLM returns 302 to accounts.google.com, the cookies are not valid.
-    const res = await fetch(NOTEBOOKLM_URL, {
-        headers: {
-            'Cookie': cookieHeader,
-            'User-Agent': USER_AGENT,
-        },
-        redirect: 'manual',
-        signal,
-    });
-
-    // A 302 redirect to accounts.google.com means cookies are not authenticating
-    if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location') ?? '';
-        if (location.includes('accounts.google.com') || location.includes('/login')) {
-            throw new Error('NotebookLM redirected to login — cookies are not valid for authenticated access.');
-        }
-    }
-
-    if (!res.ok && res.status < 300) {
-        throw new Error(`NotebookLM returned HTTP ${res.status} ${res.statusText}`);
-    }
-
-    // Must be a 200 with the actual app page
-    if (res.status !== 200) {
-        throw new Error(`NotebookLM returned unexpected status ${res.status}. Expected 200 for authenticated access.`);
-    }
-
-    const html = await res.text();
-    // Verify we got the NotebookLM app, not a login page
-    if (html.includes('accounts.google.com/ServiceLogin') || html.includes('accounts.google.com/v3/signin')) {
-        throw new Error('Got Google login page instead of NotebookLM app — cookies are not valid.');
-    }
-    if (!html.includes('LabsTailwindUi') && !html.includes('notebooklm')) {
-        throw new Error('Page does not appear to be NotebookLM — cookies may be invalid.');
-    }
-}
-
 export async function getNotebookLMCookiesViaChrome(options?: {
     timeoutMs?: number;
     debugConnectTimeoutMs?: number;
@@ -316,54 +274,25 @@ export async function getNotebookLMCookiesViaChrome(options?: {
         await cdp.send('Network.enable', {}, { sessionId });
 
         log?.('[notebooklm] Please log in to NotebookLM in the opened browser window.');
-        log?.('[notebooklm] Waiting for cookies to become available...');
 
-        const start = Date.now();
-        let lastTokenError: string | null = null;
-        while (Date.now() - start < timeoutMs) {
-            // Use Network.getAllCookies to get all browser cookies including those
-            // that Network.getCookies might miss due to URL scoping.
-            const response = await cdp.send<{ cookies?: unknown[] }>(
-                'Network.getAllCookies',
-                {},
-                { sessionId, timeoutMs: 15_000 },
-            );
-
-            const rawCookies = Array.isArray(response.cookies) ? response.cookies : [];
-            const cookieMap = buildCookieMap(
-                rawCookies.filter(
-                    (cookie): cookie is { name?: string; value?: string; domain?: string; path?: string; url?: string } =>
-                        Boolean(cookie && typeof cookie === 'object'),
-                ),
-            );
-
-            if (hasRequiredCookies(cookieMap)) {
-                // Check that Chrome actually loaded NotebookLM (not the login page)
-                // by querying the current page URL via CDP
-                try {
-                    const evalResult = await cdp.send<{ result?: { value?: string } }>(
-                        'Runtime.evaluate',
-                        { expression: 'window.location.href' },
-                        { sessionId, timeoutMs: 5_000 },
-                    );
-                    const currentUrl = evalResult?.result?.value ?? '';
-                    if (isNotebookLMAppUrl(currentUrl) && !currentUrl.includes('/login')) {
-                        log?.('[notebooklm] NotebookLM cookies validated successfully.');
-                        return cookieMap;
-                    }
-                    lastTokenError = `Page URL is ${currentUrl} — not authenticated yet`;
-                } catch (error) {
-                    // If we can't check the URL, still try to return cookies if we have them
-                    lastTokenError = error instanceof Error ? error.message : String(error);
-                }
-            }
-
-            await sleep(pollIntervalMs);
-        }
-
-        throw new Error(
-            `Timed out waiting for NotebookLM cookies after ${timeoutMs}ms${lastTokenError ? ` (last error: ${lastTokenError})` : ''}.`,
-        );
+        return await waitForSignedInCookies({
+            readCookies: async () => {
+                // Network.getAllCookies also returns cookies Network.getCookies misses due to URL scoping.
+                const response = await cdp!.send<{ cookies?: unknown[] }>('Network.getAllCookies', {}, { sessionId, timeoutMs: 15_000 });
+                const rawCookies = Array.isArray(response.cookies) ? response.cookies : [];
+                return buildCookieMap(
+                    rawCookies.filter(
+                        (cookie): cookie is { name?: string; value?: string; domain?: string; path?: string; url?: string } =>
+                            Boolean(cookie && typeof cookie === 'object'),
+                    ),
+                );
+            },
+            checkSession: (cookieMap, budgetMs) => checkSession(cookieMap, { timeoutMs: budgetMs }),
+            timeoutMs,
+            tokenCheckTimeoutMs,
+            pollIntervalMs,
+            log,
+        });
     } finally {
         if (cdp) {
             try {
@@ -390,4 +319,62 @@ export async function getNotebookLMCookiesViaChrome(options?: {
             // ignore
         }
     }
+}
+
+/**
+ * Polls the browser until the user is really signed in to NotebookLM, then returns the cookies.
+ *
+ * Cookie names and the tab URL prove nothing on notebook.google.com (the root serves the app shell
+ * signed out), so each candidate cookie set is checked with a real request. A signed-in page without
+ * a CSRF token also ends the wait: that is reported by RPCClient.init() as a skill bug instead of
+ * keeping the user waiting for a sign-in that already happened. Every check is bounded by the
+ * remaining budget, so the caller's cleanup runs on time.
+ */
+export async function waitForSignedInCookies(deps: {
+    readCookies: () => Promise<Record<string, string>>;
+    checkSession: (cookieMap: Record<string, string>, budgetMs: number) => Promise<SessionState>;
+    timeoutMs: number;
+    tokenCheckTimeoutMs: number;
+    pollIntervalMs: number;
+    log?: LogFn;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+}): Promise<Record<string, string>> {
+    const now = deps.now ?? Date.now;
+    const pause = deps.sleep ?? sleep;
+    const start = now();
+    let lastError: string | null = null;
+    let askedToSignIn = false;
+    for (;;) {
+        const remaining = deps.timeoutMs - (now() - start);
+        if (remaining <= 0) break;
+        const cookieMap = await deps.readCookies();
+        // The cookie read can take a while (CDP has its own timeout), so re-check the deadline after it.
+        const budget = deps.timeoutMs - (now() - start);
+        if (budget <= 0) break;
+        if (hasRequiredCookies(cookieMap)) {
+            try {
+                const state = await deps.checkSession(cookieMap, Math.min(deps.tokenCheckTimeoutMs, budget));
+                if (state !== 'signed_out') {
+                    deps.log?.('[notebooklm] Signed in to NotebookLM (session verified).');
+                    return cookieMap;
+                }
+                lastError = 'not signed in yet';
+            } catch (error) {
+                lastError = error instanceof SessionError ? `${error.kind}: ${error.message}` : error instanceof Error ? error.message : String(error);
+            }
+        } else {
+            lastError = 'Google sign-in cookies not present yet';
+        }
+        if (!askedToSignIn) {
+            deps.log?.('[notebooklm] Waiting for you to sign in to notebook.google.com in the browser window...');
+            askedToSignIn = true;
+        }
+        const left = deps.timeoutMs - (now() - start);
+        if (left <= 0) break;
+        await pause(Math.min(deps.pollIntervalMs, left));
+    }
+    throw new Error(
+        `Timed out after ${deps.timeoutMs}ms waiting for NotebookLM sign-in${lastError ? ` (last state: ${lastError})` : ''}.`,
+    );
 }

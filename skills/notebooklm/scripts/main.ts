@@ -8,6 +8,7 @@ import { readCookieMapFromDisk, hasRequiredCookies, writeCookieMapToDisk } from 
 import { resolveOutputDir } from './paths.js';
 import { notebookUrl } from './constants.js';
 import { RPCClient } from './rpc-client.js';
+import { SessionError } from './session.js';
 import { RPC } from './rpc-types.js';
 import { ArtifactGenerator } from './artifact-generator.js';
 import {
@@ -159,7 +160,13 @@ async function handleLogin(parsed: ParsedArgs): Promise<void> {
         textOutput('Already authenticated (session verified). Use --force to re-authenticate.');
         return;
       } catch (err) {
-        textOutput(`Cached session is no longer valid (${err instanceof Error ? err.message : String(err)}). Re-authenticating...`);
+        // Only a signed-out session is fixed by signing in again. A changed token source, a network
+        // failure or an unexpected page would just reopen Chrome in a loop, so report those and stop.
+        if (!(err instanceof SessionError) || err.kind !== 'signed_out') {
+          errorOutput(`Cannot verify the NotebookLM session: ${err instanceof Error ? err.message : String(err)}`);
+          process.exit(1);
+        }
+        textOutput('Cached session is signed out. Re-authenticating...');
       }
     }
   }
@@ -191,7 +198,10 @@ async function handleLogin(parsed: ParsedArgs): Promise<void> {
       await writeCookieMapToDisk(cookieMap, {
         log: (msg: string) => textOutput(msg),
       });
-      textOutput('Authentication successful! Cookies saved.');
+      // Prove the new session works end to end (identity and CSRF token), so a changed token source
+      // is reported now instead of as a confusing failure on the first real command.
+      await new RPCClient(cookieMap).init();
+      textOutput('Authentication successful! Session verified and cookies saved.');
     } else {
       errorOutput('Authentication incomplete — required cookies were not captured.');
       process.exit(1);

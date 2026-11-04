@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.1 — 2026-11-04
+
+### Fixed
+- **Login no longer reports success before you sign in.** `notebook.google.com` ("Gemini Notebook")
+  serves its app shell with HTTP 200 even signed out, so the old check (cookie names plus the tab URL)
+  passed within seconds and saved a signed-out session; every command then failed with
+  "Failed to extract CSRF token (SNlM0e)". Login now verifies each candidate session with a real,
+  time-bounded request (`scripts/session.ts`) and keeps the window open until the page shows a
+  signed-in account and its CSRF token, then confirms with `RPCClient.init()` before saving.
+- **Clear session errors.** `init()` raises typed `SessionError`s: `signed_out` (run `login --force`),
+  `token_source_changed` (Google moved the CSRF token; the skill needs an update), `network`,
+  `unexpected`. A cached session only reopens Chrome when it is signed out, so other failures no
+  longer loop. Redirect messages drop query strings and fragments.
+- Removed the unused `validateNotebookLMSession`.
+
 ## 1.1.0 — 2026-08-28
 
 ### Fixed

@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 
 import { formatCookieHeader } from './cookie-store.js';
 import { BATCHEXECUTE_URL, NOTEBOOKLM_ORIGIN, NOTEBOOKLM_URL, USER_AGENT, isNotebookLMAppUrl } from './constants.js';
+import { SIGNED_OUT_MESSAGE, SessionError, inspectAppShell, isAppShell, redactUrl, sessionErrorFor } from './session.js';
 
 /**
  * Extracts Set-Cookie values from a response and merges them into the cookie map.
@@ -251,61 +252,43 @@ export class RPCClient {
       redirect: 'manual',
     });
 
-    // Handle redirect — a redirect to /login or accounts.google.com means the
-    // cookies aren't authenticating. A redirect to a *different* app host means
-    // NOTEBOOKLM_ORIGIN is stale (Google renamed the service) — surface that distinctly.
+    // Redirects: a login page means signed out; another NotebookLM host means the origin is stale.
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location') ?? '';
       let resolved = location;
       try { resolved = new URL(location, NOTEBOOKLM_URL).toString(); } catch { /* keep raw */ }
-      if (isNotebookLMAppUrl(resolved) && !resolved.includes('/login')) {
-        throw new Error(
-          `NotebookLM redirected (${res.status}) to ${resolved.substring(0, 80)}. ` +
+      if (/accounts\.google\.com|\/login|ServiceLogin/.test(resolved)) {
+        throw new SessionError('signed_out', SIGNED_OUT_MESSAGE);
+      }
+      if (isNotebookLMAppUrl(resolved)) {
+        throw new SessionError(
+          'unexpected',
+          `NotebookLM redirected (${res.status}) to ${redactUrl(resolved)}. ` +
             'The app origin may have changed — set NOTEBOOKLM_BASE_URL or update scripts/constants.ts.',
         );
       }
-      throw new Error(
-        `NotebookLM redirected (${res.status}) to ${resolved.substring(0, 80)}. Cookies may be expired — try running "login --force".`,
-      );
+      throw new SessionError('unexpected', `NotebookLM redirected (${res.status}) to ${redactUrl(resolved)}.`);
     }
 
     if (!res.ok) {
-      throw new Error(`Failed to load NotebookLM page: ${res.status} ${res.statusText}`);
+      throw new SessionError('unexpected', `Failed to load NotebookLM page: ${res.status} ${res.statusText}`);
     }
 
     const html = await res.text();
-
-    // Check if we got a login page instead of the app
-    // Only check if we DON'T have the app signature — the app HTML may contain
-    // references to ServiceLogin in embedded scripts/URLs
-    if (!html.includes('LabsTailwindUi') && (html.includes('accounts.google.com/v3/signin') || html.includes('ServiceLogin'))) {
-      throw new Error(
-        'NotebookLM redirected to Google login. Cookies may be expired — try running "login --force".',
-      );
+    if (!isAppShell(html)) {
+      if (html.includes('accounts.google.com/v3/signin') || html.includes('ServiceLogin')) {
+        throw new SessionError('signed_out', SIGNED_OUT_MESSAGE);
+      }
+      throw new SessionError('unexpected', 'Unexpected page content from NotebookLM (not the app shell).');
     }
 
-    // The app shell embeds its own bundle name; a page without it is not NotebookLM.
-    if (!html.includes('LabsTailwindUi') && !html.includes('WIZ_global_data')) {
-      throw new Error('Unexpected page content from NotebookLM (not the app shell). Try running "login --force".');
-    }
-
-    // Extract SNlM0e (CSRF token)
-    const snlm0eMatch = html.match(/"SNlM0e"\s*:\s*"([^"]+)"/) || html.match(/SNlM0e.*?"([^"]{20,})"/);
-    if (!snlm0eMatch) {
-      throw new Error(
-        'Failed to extract CSRF token (SNlM0e) from NotebookLM page. ' +
-          'Cookies may be expired — try running "login --force".',
-      );
-    }
-    this.csrfToken = snlm0eMatch[1];
-
-    // Extract FdrFJe (session ID)
-    const fdrfjeMatch = html.match(/"FdrFJe"\s*:\s*"([^"]+)"/);
-    if (fdrfjeMatch) {
-      this.sessionId = fdrfjeMatch[1];
-    } else {
-      this.sessionId = '';
-    }
+    // The root serves the app shell even when signed out (notebook.google.com), so identity and
+    // the CSRF token decide. See session.ts.
+    const probe = inspectAppShell(html);
+    const problem = sessionErrorFor(probe);
+    if (problem) throw problem;
+    this.csrfToken = probe.csrf!;
+    this.sessionId = probe.sessionId ?? '';
   }
 
   /**
