@@ -7,6 +7,8 @@ export interface NoteInfo {
   content: string;
   /** True when the content is a mind-map JSON tree rather than prose. */
   isMindMap?: boolean;
+  /** True when the note is also used as a notebook source (e.g. text pasted in the web app). */
+  isSource?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -21,7 +23,14 @@ export interface NoteInfo {
 
 const INNER_ID = 0;
 const INNER_CONTENT = 1;
+const INNER_META = 2;
 const INNER_TITLE = 4;
+/** metadata[6] is true when the note is used as a source. */
+const META_IS_SOURCE = 6;
+
+function noteIsSource(meta: unknown): true | undefined {
+  return Array.isArray(meta) && meta[META_IS_SOURCE] === true ? true : undefined;
+}
 const DELETED_SENTINEL = 2;
 
 export function looksLikeMindMap(content: string): boolean {
@@ -38,14 +47,14 @@ export function parseNoteRow(item: unknown): NoteInfo | null {
     if (!id) return null;
     const content = typeof inner[INNER_CONTENT] === 'string' ? inner[INNER_CONTENT] : '';
     const title = typeof inner[INNER_TITLE] === 'string' ? inner[INNER_TITLE] : '';
-    return { id, title, content, isMindMap: looksLikeMindMap(content) };
+    return { id, title, content, isMindMap: looksLikeMindMap(content), isSource: noteIsSource(inner[INNER_META]) };
   }
 
   // Flat legacy shape: [id, content, metadata, null, title]
   if (typeof item[0] === 'string' && item[0].length >= 8) {
     const content = typeof item[1] === 'string' ? item[1] : '';
     const title = typeof item[4] === 'string' ? item[4] : '';
-    return { id: item[0], title, content, isMindMap: looksLikeMindMap(content) };
+    return { id: item[0], title, content, isMindMap: looksLikeMindMap(content), isSource: noteIsSource(item[2]) };
   }
   return null;
 }

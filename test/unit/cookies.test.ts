@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { buildCookieMap, hasRequiredCookies } from '../../skills/notebooklm/scripts/cookie-store.ts';
+import { buildCookieMap, cookieHeaderForHost, hasRequiredCookies } from '../../skills/notebooklm/scripts/cookie-store.ts';
 
 describe('cookie map', () => {
   test('prefers the per-service cookie scoped to notebook.google.com over the legacy notebooklm.google.com one', () => {
@@ -25,5 +25,21 @@ describe('cookie map', () => {
     expect(map.SID).toBe('root');
     expect(map.foo).toBeUndefined();
     expect(hasRequiredCookies(map)).toBe(true);
+  });
+
+  test('other google.com hosts get the account cookies, never the app-host OSID pair or __Host- cookies', () => {
+    // OSID on lh3.google.com loops through sign-in; on the PDF export host it answers 403.
+    const map = { SID: 's', '__Secure-1PSID': 'p', OSID: 'o', '__Secure-OSID': 'so', '__Host-GAPS': 'g' };
+    expect(cookieHeaderForHost(map, 'notebook.google.com')).toBe('SID=s; __Secure-1PSID=p; OSID=o; __Secure-OSID=so; __Host-GAPS=g');
+    for (const host of ['lh3.google.com', 'contribution.usercontent.google.com', 'accounts.google.com', 'GOOGLE.com']) {
+      expect(cookieHeaderForHost(map, host)).toBe('SID=s; __Secure-1PSID=p');
+    }
+  });
+
+  test('hosts outside google.com get no cookies: signed-URL media hosts and look-alike domains', () => {
+    const map = { SID: 's', OSID: 'o' };
+    for (const host of ['lh3.googleusercontent.com', 'rr1.googlevideo.com', 'example.com', 'evilgoogle.com', 'google.com.evil.io']) {
+      expect(cookieHeaderForHost(map, host)).toBe('');
+    }
   });
 });

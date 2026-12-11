@@ -1,6 +1,6 @@
 ---
 name: notebooklm
-description: Interact with Google NotebookLM (notebook.google.com) notebooks — chat with the AI, generate artifacts (slides, audio, video, mind maps, quizzes, flashcards, infographics, reports, data tables), manage sources (add URLs, YouTube, files, text), run research (fast/deep web research), and manage notes. Use whenever the user mentions NotebookLM, a notebook.google.com URL, audio overviews, or wants to query, create content from, or manage their notebook sources — even if they don't say "NotebookLM" explicitly.
+description: Interact with Google NotebookLM (notebook.google.com) notebooks — chat with the AI, generate artifacts (slides, audio, video, mind maps, quizzes, flashcards, infographics, comics, reports), manage sources (add URLs, YouTube, files, text), run research (fast/deep web research), and manage notes. Use whenever the user mentions NotebookLM, a notebook.google.com URL, audio overviews, or wants to query, create content from, or manage their notebook sources — even if they don't say "NotebookLM" explicitly.
 ---
 
 # NotebookLM AI Plugin
@@ -16,8 +16,8 @@ Supports:
 - Mind Map (JSON tree)
 - Flashcards / Quiz (interactive HTML)
 - Infographic (PNG — landscape, portrait, square; 11 visual styles)
+- Comic (PDF or page PNGs — default, watercolor, kawaii, fantasy styles; landscape or portrait; one page, medium, long)
 - Report (Markdown — briefing doc, study guide, blog post, custom prompt)
-- Data Table (CSV)
 - Source management (add URLs, YouTube, files, pasted text; list, delete)
 - Fast/Deep web research with auto-import
 - Notes management (create, update, delete, list)
@@ -47,15 +47,17 @@ npx -y bun scripts/main.ts chat --question "What are the key findings?"
 npx -y bun scripts/main.ts generate slide_deck --output slides.pdf
 npx -y bun scripts/main.ts generate audio --format deep_dive --length long
 npx -y bun scripts/main.ts generate quiz --difficulty medium --quantity more --output quiz.html
-npx -y bun scripts/main.ts generate data_table --instructions "Compare the frameworks" --output table.csv
+npx -y bun scripts/main.ts generate comic --style kawaii --length one_page --instructions "A lighthearted comic for beginners"
 ```
 
 ## Authentication
 
 `login` launches Chrome (with a dedicated profile under the data dir) and waits for
 you to sign in at `notebook.google.com`, then captures the Google session cookies.
-Cookies expire after a few weeks; any command that hits a login redirect tells you to
-run `login --force`.
+Sessions can expire within hours. A command run with an expired session stops with
+`Not signed in to notebook.google.com` and tells you to run `login --force`. That opens a
+Chrome window on the dedicated profile; when the profile is still signed in to Google it
+finishes by itself, otherwise the user has to sign in there, so ask them first.
 
 ```bash
 npx -y bun scripts/main.ts login            # reuse cached cookies if still valid
@@ -130,7 +132,9 @@ npx -y bun scripts/main.ts artifacts list                 # everything in the St
 npx -y bun scripts/main.ts generate <type> [options]
 ```
 
-Types: `slide_deck`, `audio`, `video`, `mind_map`, `flashcards`, `quiz`, `infographic`, `report`, `data_table`
+Types: `slide_deck`, `audio`, `video`, `mind_map`, `flashcards`, `quiz`, `infographic`, `comic`, `report`
+
+`comics` is accepted as an alias for `comic` (the Studio tile is called "Comics").
 
 Generation is asynchronous on Google's side: the command creates the artifact, polls
 the Studio list until it is completed *and* its download URL is available (audio/video
@@ -158,9 +162,9 @@ so it can be opened in a browser.
 | `slide_deck` | `--format detailed\|presenter\|pdf\|pptx`, `--length default\|short` (PPTX by default; `--format pdf` or an `.pdf` output path selects the PDF) |
 | `quiz`, `flashcards` | `--difficulty easy\|medium\|hard`, `--quantity fewer\|standard\|more` |
 | `infographic` | `--orientation landscape\|portrait\|square`, `--detail concise\|standard\|detailed`, `--style auto\|sketch_note\|professional\|bento_grid\|editorial\|instructional\|bricks\|clay\|anime\|kawaii\|scientific` |
+| `comic` | `--style default\|watercolor\|kawaii\|fantasy`, `--format landscape\|portrait`, `--length one_page\|medium\|long`, `--instructions` (outline, characters, tone) |
 | `report` | `--format briefing\|study_guide\|blog_post\|custom`, `--prompt "<full prompt>"` (custom) |
 | `mind_map` | `--instructions` only |
-| `data_table` | `--instructions` (what to tabulate) |
 
 ### Output formats
 
@@ -172,8 +176,8 @@ so it can be opened in a browser.
 | `mind_map` | JSON tree `{ name, children: [...] }` |
 | `flashcards`, `quiz` | self-contained interactive HTML |
 | `infographic` | PNG |
+| `comic` | PDF of the whole comic by default. An `--output` path ending in `.png` saves the page images instead: that exact path for a one-page comic, `name-1.png`, `name-2.png`, … for longer ones |
 | `report` | Markdown |
-| `data_table` | CSV (headers + rows) |
 
 ## Environment variables
 
@@ -201,10 +205,12 @@ Quota rejections surface as an `RPCError` of kind `rate_limit`.
 
 | Symptom | Meaning / fix |
 |---------|---------------|
-| `redirected (302) to …/login` | Cookies expired → `login --force` |
+| `Not signed in to notebook.google.com` or `redirected (302) to …/login` | Session expired → `login --force` (opens Chrome; the user may need to sign in), then rerun the command |
+| `notebooks remote` shows fewer sources than `sources list` | The account-wide list doesn't include text pasted in the web app; `sources list` is the accurate count |
 | `redirected … The app origin may have changed` | Google moved the app again → set `NOTEBOOKLM_BASE_URL` |
 | `RPC xxxx not present in response … method ID may have changed` | Google rotated an RPC id → update `scripts/rpc-types.ts` (compare with [notebooklm-py](https://github.com/teng-lin/notebooklm-py)) |
 | `INVALID_ARGUMENT` / `FAILED_PRECONDITION` | Payload shape rejected — run `npx -y bun test` and diff `scripts/*-manager.ts` against the reference projects |
+| `Found 0 ready source(s)` on a notebook that has sources | Google moved where sources are listed again → compare `parseNotebookSources` in `scripts/source-manager.ts` with a fresh `GET_NOTEBOOK` response |
 | `did not return an artifact ID` | Notebook has no *ready* sources, or the artifact type isn't enabled for the account |
 
 ## Tests

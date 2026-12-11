@@ -108,8 +108,8 @@ Ask questions and get source-grounded answers with citations — the same AI cha
 | **Flashcards** | HTML / JSON | Study cards generated from source material |
 | **Quiz** | HTML / JSON | Multiple-choice quiz with answer key and explanations |
 | **Infographic** | PNG | Visual summary in landscape, portrait, or square orientation |
+| **Comic** | PDF / PNG | AI comic from your sources (default, watercolor, kawaii, fantasy; landscape or portrait; one page, medium, long) |
 | **Report** | Markdown | Written report (briefing doc, study guide, blog post) |
-| **Data Table** | CSV / Sheets | Structured data extracted from your sources |
 
 ### Source Management
 
@@ -159,6 +159,9 @@ Just describe what you need to Claude — the skill triggers automatically:
 
 **"Make a portrait infographic highlighting the key findings"**
 > Produces a PNG infographic in portrait orientation.
+
+**"Turn my sources into a one-page kawaii comic for beginners"**
+> Generates a comic and saves it as a PDF (or page PNGs with a `.png` output path).
 
 **"Create a note called 'Key Takeaways' with a summary of the main points"**
 > Creates a new note in the notebook with the specified content.
@@ -252,7 +255,7 @@ graph TB
         F2 --> S["AI Chat with Citations"]
         G --> J["Slides / Audio / Video"]
         G --> K["Quiz / Flashcards"]
-        G --> L["Infographic / Report"]
+        G --> L["Infographic / Comic / Report"]
         H --> M["URL / YouTube / File / Text"]
         I --> N["Fast & Deep Web Research"]
     end
@@ -334,8 +337,7 @@ The plugin captures **all Google domain cookies** (30+) via Chrome DevTools Prot
 
 ## Known Limitations
 
-- **Audio / Video / Slides download:** These streaming media types are created successfully on NotebookLM's servers, but auto-download requires browser-level cookie handling. The plugin returns the artifact URL for manual browser download. Static media (infographics, reports) download automatically.
-- **Data Table:** Parameter structure for type 9 artifacts is still being reverse-engineered.
+- **Audio / Video / Slides download:** These streaming media types are created successfully on NotebookLM's servers, but auto-download requires browser-level cookie handling. The plugin returns the artifact URL for manual browser download. Static media (infographics, comics, reports) download automatically.
 - **Host:** The skill targets `notebook.google.com` and accepts both `notebook.google.com` and `notebooklm.google.com` notebook URLs. Set `NOTEBOOKLM_BASE_URL` to override the host.
 - **RPC method IDs / payloads:** Google can change these at any time. The wire shapes are pinned by unit tests (`cd skills/notebooklm && npx -y bun test tests/unit`) and live tests (`npx -y bun test tests/live.test.ts`). If a call fails with "method ID may have changed" or `INVALID_ARGUMENT`, compare `scripts/rpc-types.ts` with the [notebooklm-py](https://github.com/teng-lin/notebooklm-py) and [notebooklm-sdk](https://github.com/agmmnn/notebooklm-sdk) projects.
 

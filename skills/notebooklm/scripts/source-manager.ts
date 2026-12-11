@@ -2,7 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import { RPCClient } from './rpc-client.js';
-import { RPC, SOURCE_STATUS, SOURCE_TYPE_CODE, templateBlock } from './rpc-types.js';
+import { NOTE_SOURCE_KIND, RPC, SOURCE_STATUS, SOURCE_TYPE_CODE, templateBlock } from './rpc-types.js';
 import { NOTEBOOKLM_ORIGIN, UPLOAD_URL, USER_AGENT } from './constants.js';
 import { formatCookieHeader } from './cookie-store.js';
 
@@ -18,6 +18,11 @@ export interface SourceInfo {
   status: 'processing' | 'ready' | 'error';
   createdAt?: string;
   wordCount?: number;
+  /**
+   * Set only for note-backed sources (text pasted in the web app since Dec 2026).
+   * Requests must reference these as `[id, kind]` — see artifactSourceRef / chatSourceRef.
+   */
+  kind?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -83,8 +88,40 @@ export function parseSourceRow(entry: unknown): SourceInfo | null {
 /** Extracts source rows from a GET_NOTEBOOK response (`data[0][1]`). */
 export function parseNotebookSources(data: unknown): SourceInfo[] {
   const notebook = Array.isArray(data) ? data[0] : undefined;
-  const rows = Array.isArray(notebook) && Array.isArray(notebook[1]) ? (notebook[1] as unknown[]) : [];
-  return rows.map(parseSourceRow).filter((s): s is SourceInfo => s !== null);
+  if (!Array.isArray(notebook)) return [];
+  const rows = Array.isArray(notebook[1]) ? (notebook[1] as unknown[]) : [];
+  const noteRows = Array.isArray(notebook[NOTE_SOURCES_INDEX]) ? (notebook[NOTE_SOURCES_INDEX] as unknown[]) : [];
+  return [
+    ...rows.map(parseSourceRow).filter((s): s is SourceInfo => s !== null),
+    ...noteRows.map(parseNoteSourceRow).filter((s): s is SourceInfo => s !== null),
+  ];
+}
+
+/** notebook[17] of GET_NOTEBOOK: every note; the ones used as sources carry a flag (classic sources stay at notebook[1]). */
+const NOTE_SOURCES_INDEX = 17;
+
+/** meta[6] of a notebook[17] row: true when the note is used as a source, false for a plain note. */
+const NOTE_IS_SOURCE_INDEX = 6;
+
+/**
+ * Note-backed source row: `[id, null, [1, null, [created], null, null, [updated], true, kind], null, title]`.
+ * These hold their text inline, so there is no ingestion state to wait for.
+ * A plain note has the same shape with `false` and no kind: it is not a source, and
+ * referencing it in a generate or chat request is rejected, so it is skipped.
+ */
+export function parseNoteSourceRow(entry: unknown): SourceInfo | null {
+  if (!Array.isArray(entry) || typeof entry[0] !== 'string' || entry[0].length < 8) return null;
+  const meta = Array.isArray(entry[2]) ? (entry[2] as unknown[]) : [];
+  if (meta[NOTE_IS_SOURCE_INDEX] !== true) return null;
+  const ts = meta[2];
+  return {
+    id: entry[0],
+    title: typeof entry[4] === 'string' ? entry[4] : entry[0],
+    type: 'pasted_text',
+    status: 'ready',
+    createdAt: Array.isArray(ts) && typeof ts[0] === 'number' ? new Date(ts[0] * 1000).toISOString() : undefined,
+    kind: typeof meta[7] === 'number' ? (meta[7] as number) : NOTE_SOURCE_KIND,
+  };
 }
 
 /** Extracts the newly created rows from an ADD_SOURCE / ADD_SOURCE_FILE response. */
@@ -276,6 +313,18 @@ export async function listSources(rpc: RPCClient, notebookId: string): Promise<S
   const response = await rpc.execute(RPC.GET_NOTEBOOK, buildGetNotebookParams(notebookId), `/notebook/${notebookId}`);
   if (!Array.isArray(response)) throw new Error('GET_NOTEBOOK returned an unexpected response format');
   return parseNotebookSources(response);
+}
+
+/**
+ * The ready sources as request inputs: their ids, plus the kind code of the
+ * note-backed ones. Pass both to `generate` / `chat` — a note-backed source
+ * referenced without its kind is rejected with INVALID_ARGUMENT.
+ */
+export function readySourceRefs(sources: SourceInfo[]): { sourceIds: string[]; sourceKinds: Record<string, number> } {
+  const ready = sources.filter((s) => s.status === 'ready');
+  const sourceKinds: Record<string, number> = {};
+  for (const s of ready) if (s.kind !== undefined) sourceKinds[s.id] = s.kind;
+  return { sourceIds: ready.map((s) => s.id), sourceKinds };
 }
 
 export async function deleteSource(rpc: RPCClient, notebookId: string, sourceId: string): Promise<void> {

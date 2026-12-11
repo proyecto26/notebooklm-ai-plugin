@@ -30,12 +30,14 @@ export type ArtifactType =
     | 'mind_map'
     | 'infographic'
     | 'slide_deck'
-    | 'data_table';
+    | 'comic';
 
 export interface ArtifactConfig {
     type: ArtifactType;
     notebookId: string;
     sourceIds?: string[];
+    /** Kind code per source id, only for note-backed sources (SourceInfo.kind). */
+    sourceKinds?: Record<string, number>;
     instructions?: string;
     language?: string;
     // Audio
@@ -77,6 +79,10 @@ export interface ArtifactConfig {
         | 'anime'
         | 'kawaii'
         | 'scientific';
+    // Comic
+    comicStyle?: 'default' | 'watercolor' | 'kawaii' | 'fantasy';
+    comicFormat?: 'landscape' | 'portrait';
+    comicLength?: 'one_page' | 'medium' | 'long';
     // Report
     reportFormat?: 'briefing' | 'study_guide' | 'blog_post' | 'custom';
     /** Full prompt for reportFormat === 'custom' (defaults to a generic report prompt). */
@@ -91,8 +97,12 @@ export interface ArtifactResult {
     downloadUrl?: string;
     /** Alternate download URL (slide decks: PDF when downloadUrl is PPTX). */
     alternateUrl?: string;
+    /** Comic page image URLs (PNG), in reading order. downloadUrl is the PDF of the whole comic. */
+    pageUrls?: string[];
     content?: string;
     filePath?: string;
+    /** Every file written when one artifact saves as several (comic pages as PNG). */
+    filePaths?: string[];
     downloadError?: string;
 }
 

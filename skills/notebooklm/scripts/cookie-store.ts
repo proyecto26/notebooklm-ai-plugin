@@ -166,3 +166,31 @@ export function formatCookieHeader(cookieMap: Record<string, string>): string {
         .map(([name, value]) => `${name}=${value}`)
         .join('; ');
 }
+
+/** Per-service session cookies Google scopes to the NotebookLM app host only. */
+const APP_HOST_ONLY_COOKIES = new Set(['OSID', '__Secure-OSID']);
+
+/**
+ * Cookie header for a media request to `hostname`: an approximation of browser
+ * cookie scoping (the saved map keeps no domain, so it works from cookie names).
+ *
+ * The saved cookie map is flat (name -> value, no domain), so it cannot be sent
+ * as-is to every host:
+ *  - the app host gets everything;
+ *  - other `google.com` hosts get the account cookies but not the app-host `OSID`
+ *    pair (it makes `lh3.google.com` bounce through accounts.google.com forever and
+ *    `contribution.usercontent.google.com` answer 403) nor any `__Host-` cookie
+ *    (bound to the single host that set it);
+ *  - every other host gets none — including `googleusercontent.com` and
+ *    `googlevideo.com`, which authorise through the signed URL, not cookies.
+ */
+export function cookieHeaderForHost(cookieMap: Record<string, string>, hostname: string): string {
+    const host = hostname.toLowerCase();
+    if (host === NOTEBOOKLM_HOST) return formatCookieHeader(cookieMap);
+    if (host !== 'google.com' && !host.endsWith('.google.com')) return '';
+    return formatCookieHeader(
+        Object.fromEntries(
+            Object.entries(cookieMap).filter(([name]) => !APP_HOST_ONLY_COOKIES.has(name) && !name.startsWith('__Host-')),
+        ),
+    );
+}

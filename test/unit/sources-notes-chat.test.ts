@@ -57,6 +57,47 @@ describe('source parsing (recorded fixtures)', () => {
     expect(sources[0].wordCount).toBeGreaterThan(0);
   });
 
+  test('GET_NOTEBOOK → note-backed sources at notebook[17] are listed after the classic ones, with their kind', () => {
+    // Shapes copied from a live notebook holding one URL source and one text pasted in the web app (Dec 2026).
+    const notebook = new Array(18).fill(null);
+    notebook[0] = 'Test 101';
+    notebook[1] = [[['f9924f1e-93df-4208-bdf2-0094f12e72fe'], 'Water cycle - Wikipedia', [null, 6740, [1796972463, 0], null, 5, null, 1, ['https://en.wikipedia.org/wiki/Water_cycle']], [null, 2]]];
+    notebook[17] = [['bbab7cf6-0881-4fed-9bcb-cdd435c4989a', null, [1, null, [1796971466, 96650000], null, null, [1796971465, 728382000], true, 2], null, 'The Water Cycle.']];
+    const sources = parseNotebookSources([notebook]);
+    expect(sources.map((s) => [s.id.slice(0, 8), s.type, s.status, s.kind])).toEqual([
+      ['f9924f1e', 'web', 'ready', undefined],
+      ['bbab7cf6', 'pasted_text', 'ready', 2],
+    ]);
+    expect(sources[1].title).toBe('The Water Cycle.');
+    expect(sources[1].createdAt).toBe(new Date(1796971466 * 1000).toISOString());
+  });
+
+  test('GET_NOTEBOOK with only note-backed sources (notebook[1] null) still lists them', () => {
+    const notebook = new Array(18).fill(null);
+    notebook[17] = [['bbab7cf6-0881-4fed-9bcb-cdd435c4989a', null, [1, null, null, null, null, null, true, 2], null, 'T']];
+    expect(parseNotebookSources([notebook]).map((s) => s.kind)).toEqual([2]);
+    expect(parseNotebookSources([new Array(14).fill(null)])).toEqual([]);
+  });
+
+  test('GET_NOTEBOOK → plain notes at notebook[17] are not sources (live rows, Dec 2026)', () => {
+    // A note made with `notes create` shares the list with the pasted text; only the flagged row is a source.
+    const notebook = new Array(18).fill(null);
+    notebook[17] = [
+      ['897d43ff-a296-4c74-9c04-ed3cbb2f4168', null, [1, null, [1796994336, 618690000], null, null, [1796994336, 618690000], false], null, 'probe note'],
+      ['bbab7cf6-0881-4fed-9bcb-cdd435c4989a', null, [1, null, [1796971466, 96650000], null, null, [1796971465, 728382000], true, 2], null, 'The Water Cycle.'],
+    ];
+    expect(parseNotebookSources([notebook]).map((s) => s.id.slice(0, 8))).toEqual(['bbab7cf6']);
+  });
+
+  test('notes list flags the notes that are used as sources', () => {
+    const notes = parseNotesList([[
+      ['897d43ff-a296-4c74-9c04-ed3cbb2f4168', ['897d43ff-a296-4c74-9c04-ed3cbb2f4168', 'body', [1, null, [1796994336, 0], null, null, [1796994336, 0], false], null, 'probe note']],
+      ['bbab7cf6-0881-4fed-9bcb-cdd435c4989a', ['bbab7cf6-0881-4fed-9bcb-cdd435c4989a', 'The Water Cycle', [1, null, [1796971466, 0], null, null, [1796971465, 0], true, 2], null, 'The Water Cycle']],
+      ['740eece7-ff95-4c8a-9813-d97f90d0608f', null, 2],
+    ]]);
+    expect(notes.map((n) => [n.id.slice(0, 8), n.isSource])).toEqual([['897d43ff', undefined], ['bbab7cf6', true]]);
+  });
+
   test('ADD_SOURCE → the new row', () => {
     const added = parseAddedSources(decodeBatchResponse(fixture('sources_add_url'), 'izAoDd'));
     expect(added).toHaveLength(1);
@@ -103,6 +144,11 @@ describe('chat', () => {
     const body = buildChatBody(params, 'TOKEN');
     expect(body.startsWith('f.req=' + encodeURIComponent(JSON.stringify([null, JSON.stringify(params)])))).toBe(true);
     expect(body.endsWith('&at=TOKEN&')).toBe(true);
+  });
+
+  test('note-backed sources are referenced as [null, null, null, [id, kind]] (web client, Dec 2026)', () => {
+    const params = buildChatParams({ sourceIds: ['classic-1', 'note-1'], sourceKinds: { 'note-1': 2 }, question: 'Q?', notebookId: 'nb' });
+    expect(params[0]).toEqual([[['classic-1']], [null, null, null, ['note-1', 2]]]);
   });
 
   test('parses a recorded streamed answer, picking the marked answer chunk and its citations', () => {

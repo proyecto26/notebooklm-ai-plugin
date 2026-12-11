@@ -1,6 +1,6 @@
 import { formatCookieHeader } from './cookie-store.js';
 import { collectEnvelopes, parseChunkedPayloads, RPCClient } from './rpc-client.js';
-import { RPC } from './rpc-types.js';
+import { RPC, chatSourceRef } from './rpc-types.js';
 import { CHAT_STREAM_URL, NOTEBOOKLM_ORIGIN, USER_AGENT, notebookUrl } from './constants.js';
 import type { LogFn } from './types.js';
 
@@ -17,6 +17,8 @@ export interface ChatOptions {
   notebookId: string;
   question: string;
   sourceIds: string[];
+  /** Kind code per source id, only for note-backed sources (SourceInfo.kind). */
+  sourceKinds?: Record<string, number>;
   /** Server conversation id (from a previous answer) to continue a thread. */
   conversationId?: string;
   /** Prior turns, replayed so the model has context (oldest first). */
@@ -50,11 +52,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /**
  * Wire params for GenerateFreeFormStreamed:
- *   [ [[[sid]],...], question, history, [2,null,[1],[1]], conversationId, null, null, notebookId, 1 ]
+ *   [ [sourceRef,...], question, history, [2,null,[1],[1]], conversationId, null, null, notebookId, 1 ]
+ * where sourceRef is `[[sid]]`, or `[null, null, null, [sid, kind]]` for a note-backed source.
  * History entries alternate [answer, null, 2] / [query, null, 1].
  */
 export function buildChatParams(opts: {
   sourceIds: string[];
+  sourceKinds?: Record<string, number>;
   question: string;
   history?: ChatTurn[];
   conversationId?: string | null;
@@ -62,7 +66,7 @@ export function buildChatParams(opts: {
 }): unknown[] {
   const history = (opts.history ?? []).map((t) => [t.text, null, t.role === 'user' ? 1 : 2]);
   return [
-    opts.sourceIds.map((id) => [[id]]),
+    opts.sourceIds.map((id) => chatSourceRef(id, opts.sourceKinds?.[id])),
     opts.question,
     history.length ? history : null,
     [2, null, [1], [1]],
@@ -208,6 +212,7 @@ export async function chat(options: ChatOptions): Promise<ChatResponse> {
 
   const params = buildChatParams({
     sourceIds,
+    sourceKinds: options.sourceKinds,
     question,
     history: options.history,
     conversationId: options.conversationId ?? null,

@@ -10,6 +10,9 @@ import {
   ARTIFACT_TYPE_CODE,
   AUDIO_FORMAT,
   AUDIO_LENGTH,
+  COMIC_FORMAT,
+  COMIC_LENGTH,
+  COMIC_STYLE,
   INFOGRAPHIC_DETAIL,
   INFOGRAPHIC_ORIENTATION,
   INFOGRAPHIC_STYLE,
@@ -21,6 +24,7 @@ import {
   VIDEO_FORMAT,
   VIDEO_STYLE,
   artifactClientOptions,
+  artifactSourceRef,
 } from './rpc-types.js';
 
 // ---------------------------------------------------------------------------
@@ -29,7 +33,7 @@ import {
 //   [0] id            [1] title        [2] type code     [3] sources
 //   [4] status        [6] audio meta   [7] report md     [8] video meta
 //   [9] options (variant at [9][1][0]) [14] infographic  [16] slide deck
-//   [18] data table payload
+//   [38] comic ([options, title, pages, pdf url])
 const ROW = {
   ID: 0,
   TITLE: 1,
@@ -41,17 +45,12 @@ const ROW = {
   OPTIONS: 9,
   INFOGRAPHIC: 14,
   SLIDES: 16,
-  DATA_TABLE: 18,
+  COMIC: 38,
 } as const;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/** Wraps each id as [[id]] (depth-2 nesting used in artifact descriptors). */
-export function tripleNest(ids: string[]): string[][][] {
-  return ids.map((id) => [[id]]);
-}
 
 /** Wraps each id as [id]. */
 export function doubleNest(ids: string[]): string[][] {
@@ -73,6 +72,10 @@ function findUrlInNested(data: unknown, depth = 0): string | undefined {
     }
   }
   return undefined;
+}
+
+function isImagePath(p: string): boolean {
+  return path.extname(p).toLowerCase() === '.png';
 }
 
 export function resolveStatus(code: number): ArtifactResult['status'] {
@@ -114,8 +117,8 @@ export function inferArtifactType(row: unknown[]): ArtifactType {
       return 'infographic';
     case ARTIFACT_TYPE_CODE.slide_deck:
       return 'slide_deck';
-    case ARTIFACT_TYPE_CODE.data_table:
-      return 'data_table';
+    case ARTIFACT_TYPE_CODE.comic:
+      return 'comic';
     case ARTIFACT_TYPE_CODE.quiz: {
       const options = row[ROW.OPTIONS];
       const variant = Array.isArray(options) && Array.isArray(options[1]) ? options[1][0] : undefined;
@@ -216,6 +219,31 @@ export function extractInfographicUrl(row: unknown[]): string | undefined {
   return findUrlInNested(meta);
 }
 
+/**
+ * Comic: row[38] = [options, title, pages, pdfUrl]; each page is
+ * `[[imageUrl, width, height], summary, script]` (PNG page images, one PDF of the whole comic).
+ */
+export function extractComic(row: unknown[]): { pdf?: string; pages: string[] } {
+  const meta = row[ROW.COMIC];
+  if (!Array.isArray(meta)) return { pages: [] };
+  const pages: string[] = [];
+  if (Array.isArray(meta[2])) {
+    for (const page of meta[2]) {
+      const image = Array.isArray(page) ? page[0] : undefined;
+      if (Array.isArray(image) && isHttp(image[0])) pages.push(image[0]);
+    }
+  }
+  return { pdf: isHttp(meta[3]) ? meta[3] : undefined, pages };
+}
+
+/** Output paths for comic page images: the path itself for one page, `name-1.png`, `name-2.png`, … otherwise. */
+export function comicPagePaths(outputPath: string, pageCount: number): string[] {
+  if (pageCount <= 1) return pageCount === 1 ? [outputPath] : [];
+  const ext = path.extname(outputPath);
+  const stem = outputPath.slice(0, outputPath.length - ext.length);
+  return Array.from({ length: pageCount }, (_, i) => `${stem}-${i + 1}${ext}`);
+}
+
 /** Report: row[7] is the markdown string (or [markdown]). */
 export function extractReportContent(row: unknown[]): string | undefined {
   const section = row[ROW.REPORT];
@@ -224,49 +252,15 @@ export function extractReportContent(row: unknown[]): string | undefined {
   return undefined;
 }
 
-/** Concatenates every string leaf in a rich-text cell (integers are position markers). */
-function extractCellText(cell: unknown): string {
-  if (typeof cell === 'string') return cell;
-  if (Array.isArray(cell)) return cell.map(extractCellText).join('');
-  return '';
-}
-
-function csvEscape(v: string): string {
-  return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-}
-
-/**
- * Data table: row[18] holds a rich-text document; rows live at
- * payload[0][0][0][0][4][2] as `[start, end, [cell, ...]]`, first row = headers.
- */
-export function parseDataTable(payload: unknown): { headers: string[]; rows: string[][] } | undefined {
-  const rowsArray = (payload as unknown[][][][][][][])?.[0]?.[0]?.[0]?.[0]?.[4]?.[2];
-  if (!Array.isArray(rowsArray) || rowsArray.length === 0) return undefined;
-  let headers: string[] = [];
-  const rows: string[][] = [];
-  rowsArray.forEach((section, i) => {
-    if (!Array.isArray(section) || !Array.isArray(section[2])) return;
-    const values = (section[2] as unknown[]).map(extractCellText);
-    if (i === 0) headers = values;
-    else rows.push(values);
-  });
-  if (!headers.length) return undefined;
-  return { headers, rows };
-}
-
-export function dataTableToCsv(table: { headers: string[]; rows: string[][] }): string {
-  return [table.headers, ...table.rows].map((r) => r.map(csvEscape).join(',')).join('\n') + '\n';
-}
-
 // ---------------------------------------------------------------------------
 // Param builders (exported for tests)
 // ---------------------------------------------------------------------------
 
-function descriptor(typeCode: number, sourceIds: string[], slots: Record<number, unknown>): unknown[] {
+function descriptor(typeCode: number, config: ArtifactConfig, slots: Record<number, unknown>): unknown[] {
   const maxIdx = Math.max(3, ...Object.keys(slots).map(Number));
   const desc: unknown[] = new Array(maxIdx + 1).fill(null);
   desc[2] = typeCode;
-  desc[3] = tripleNest(sourceIds);
+  desc[3] = (config.sourceIds ?? []).map((id) => artifactSourceRef(id, config.sourceKinds?.[id]));
   for (const [idx, value] of Object.entries(slots)) desc[Number(idx)] = value;
   return desc;
 }
@@ -281,7 +275,7 @@ export function buildAudioParams(config: ArtifactConfig): unknown[] {
   const length = AUDIO_LENGTH[config.audioLength ?? 'default'];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.audio, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.audio, config, {
       6: [null, [config.instructions ?? null, length, null, doubleNest(ids), config.language ?? 'en', null, format]],
     }),
   );
@@ -299,7 +293,7 @@ export function buildVideoParams(config: ArtifactConfig): unknown[] {
   }
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.video, ids, { 8: [null, null, inner] }),
+    descriptor(ARTIFACT_TYPE_CODE.video, config, { 8: [null, null, inner] }),
   );
 }
 
@@ -311,7 +305,7 @@ export function buildReportParams(config: ArtifactConfig): unknown[] {
   if (key !== 'custom' && config.instructions) prompt = `${prompt}\n\n${config.instructions}`;
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.report, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.report, config, {
       7: [null, [preset.title, preset.description, null, doubleNest(ids), config.language ?? 'en', prompt, null, true]],
     }),
   );
@@ -326,7 +320,7 @@ export function buildQuizParams(config: ArtifactConfig): unknown[] {
   const ids = config.sourceIds ?? [];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.quiz, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.quiz, config, {
       9: [null, [APP_VARIANT.quiz, null, config.instructions ?? null, null, null, null, null, quizOptionPair(config)]],
     }),
   );
@@ -336,7 +330,7 @@ export function buildFlashcardsParams(config: ArtifactConfig): unknown[] {
   const ids = config.sourceIds ?? [];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.flashcards, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.flashcards, config, {
       9: [null, [APP_VARIANT.flashcards, null, config.instructions ?? null, null, null, null, quizOptionPair(config)]],
     }),
   );
@@ -349,7 +343,7 @@ export function buildMindMapParams(config: ArtifactConfig): unknown[] {
   const options: unknown[] = instructions ? [APP_VARIANT.mind_map, null, instructions] : [APP_VARIANT.mind_map];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.mind_map, ids, { 9: [null, options] }),
+    descriptor(ARTIFACT_TYPE_CODE.mind_map, config, { 9: [null, options] }),
   );
 }
 
@@ -357,7 +351,7 @@ export function buildSlideDeckParams(config: ArtifactConfig): unknown[] {
   const ids = config.sourceIds ?? [];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.slide_deck, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.slide_deck, config, {
       16: [[
         config.instructions ?? null,
         config.language ?? 'en',
@@ -372,7 +366,7 @@ export function buildInfographicParams(config: ArtifactConfig): unknown[] {
   const ids = config.sourceIds ?? [];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.infographic, ids, {
+    descriptor(ARTIFACT_TYPE_CODE.infographic, config, {
       14: [[
         config.instructions ?? null,
         config.language ?? 'en',
@@ -385,12 +379,21 @@ export function buildInfographicParams(config: ArtifactConfig): unknown[] {
   );
 }
 
-export function buildDataTableParams(config: ArtifactConfig): unknown[] {
+export function buildComicParams(config: ArtifactConfig): unknown[] {
   const ids = config.sourceIds ?? [];
   return createParams(
     config.notebookId,
-    descriptor(ARTIFACT_TYPE_CODE.data_table, ids, {
-      18: [null, [config.instructions ?? null, config.language ?? 'en']],
+    descriptor(ARTIFACT_TYPE_CODE.comic, config, {
+      38: [[
+        config.instructions ?? null,
+        config.language ?? 'en',
+        COMIC_STYLE[config.comicStyle ?? 'default'],
+        null,
+        null,
+        null,
+        COMIC_FORMAT[config.comicFormat ?? 'landscape'],
+        COMIC_LENGTH[config.comicLength ?? 'medium'],
+      ]],
     }),
   );
 }
@@ -404,11 +407,11 @@ export const PARAM_BUILDERS: Record<ArtifactType, (c: ArtifactConfig) => unknown
   mind_map: buildMindMapParams,
   slide_deck: buildSlideDeckParams,
   infographic: buildInfographicParams,
-  data_table: buildDataTableParams,
+  comic: buildComicParams,
 };
 
 /** Media artifacts flip to COMPLETED before their download URL lands; keep polling until it does. */
-const MEDIA_TYPES: ReadonlySet<ArtifactType> = new Set(['audio', 'video', 'infographic', 'slide_deck']);
+const MEDIA_TYPES: ReadonlySet<ArtifactType> = new Set(['audio', 'video', 'infographic', 'slide_deck', 'comic']);
 
 // ---------------------------------------------------------------------------
 // ArtifactGenerator
@@ -448,7 +451,7 @@ export class ArtifactGenerator {
   async poll(
     notebookId: string,
     artifactId: string,
-    options?: { intervalMs?: number; timeoutMs?: number; onTick?: (row: ArtifactRow | null) => void; wantPdf?: boolean },
+    options?: { intervalMs?: number; timeoutMs?: number; onTick?: (row: ArtifactRow | null) => void; wantPdf?: boolean; wantPages?: boolean },
   ): Promise<ArtifactRow> {
     const intervalMs = options?.intervalMs ?? 5000;
     const timeoutMs = options?.timeoutMs ?? 1_200_000; // 20 minutes (audio/video can take 15+)
@@ -463,7 +466,7 @@ export class ArtifactGenerator {
         missing = 0;
         const status = resolveStatus(row.status);
         if (status === 'failed') return row;
-        if (status === 'completed' && (!MEDIA_TYPES.has(row.type) || this.hasMediaUrl(row, options?.wantPdf))) return row;
+        if (status === 'completed' && (!MEDIA_TYPES.has(row.type) || this.hasMediaUrl(row, options?.wantPdf, options?.wantPages))) return row;
       } else if (++missing >= 5) {
         throw new Error(`Artifact ${artifactId} disappeared from the notebook (it may have been deleted).`);
       }
@@ -473,7 +476,7 @@ export class ArtifactGenerator {
     throw new Error(`Artifact ${artifactId} timed out after ${Math.round(timeoutMs / 1000)}s — it may still be generating.`);
   }
 
-  private hasMediaUrl(row: ArtifactRow, wantPdf = false): boolean {
+  private hasMediaUrl(row: ArtifactRow, wantPdf = false, wantPages = false): boolean {
     switch (row.type) {
       case 'audio':
         return Boolean(extractAudioUrl(row.raw));
@@ -487,6 +490,11 @@ export class ArtifactGenerator {
         // exports can land a poll apart, and we must never save PPTX to a .pdf path.
         return wantPdf ? Boolean(u.pdf) : Boolean(u.pdf || u.pptx);
       }
+      case 'comic': {
+        // Wait for the file that will actually be saved: the page images or the PDF.
+        const c = extractComic(row.raw);
+        return wantPages ? c.pages.length > 0 : Boolean(c.pdf);
+      }
       default:
         return true;
     }
@@ -494,6 +502,14 @@ export class ArtifactGenerator {
 
   /** Writes the artifact to disk (media via authenticated HTTP, text directly). */
   async download(artifact: ArtifactResult, outputPath: string): Promise<string> {
+    if (artifact.pageUrls && isImagePath(outputPath)) {
+      // A comic's downloadUrl is a PDF; never write it to a .png path.
+      if (!artifact.pageUrls.length) throw new Error(`Comic ${artifact.id} has no page images yet; use a .pdf output path.`);
+      const targets = comicPagePaths(outputPath, artifact.pageUrls.length);
+      for (let i = 0; i < targets.length; i++) await this.rpc.fetchMediaWithCookies(artifact.pageUrls[i], targets[i]);
+      artifact.filePaths = targets;
+      return targets[0];
+    }
     if (artifact.downloadUrl) {
       await this.rpc.fetchMediaWithCookies(artifact.downloadUrl, outputPath);
       return outputPath;
@@ -518,6 +534,7 @@ export class ArtifactGenerator {
     const initial = await this.create(config);
     const row = await this.poll(config.notebookId, initial.id, {
       wantPdf: config.type === 'slide_deck' && options?.preferPdf === true,
+      wantPages: config.type === 'comic' && outputPath !== undefined && isImagePath(outputPath),
       onTick: (r) => options?.log?.(`  status: ${r ? resolveStatus(r.status) : 'not listed yet'}`),
     });
 
@@ -527,7 +544,7 @@ export class ArtifactGenerator {
 
     const enriched = await this.resolveContent(config.notebookId, row, config.type, options?.preferPdf);
 
-    if (outputPath && (enriched.downloadUrl || enriched.content !== undefined)) {
+    if (outputPath && (enriched.downloadUrl || enriched.pageUrls?.length || enriched.content !== undefined)) {
       try {
         enriched.filePath = await this.download(enriched, outputPath);
       } catch (downloadErr) {
@@ -568,6 +585,12 @@ export class ArtifactGenerator {
       case 'infographic':
         result.downloadUrl = extractInfographicUrl(row.raw);
         break;
+      case 'comic': {
+        const comic = extractComic(row.raw);
+        result.downloadUrl = comic.pdf;
+        result.pageUrls = comic.pages;
+        break;
+      }
       case 'report':
         result.content = extractReportContent(row.raw);
         break;
@@ -578,11 +601,6 @@ export class ArtifactGenerator {
       case 'mind_map':
         result.content = await this.fetchInteractive(notebookId, row.id, 3);
         break;
-      case 'data_table': {
-        const table = parseDataTable(row.raw[ROW.DATA_TABLE]);
-        result.content = table ? dataTableToCsv(table) : undefined;
-        break;
-      }
     }
     return result;
   }

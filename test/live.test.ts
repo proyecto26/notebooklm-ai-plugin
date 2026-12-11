@@ -10,7 +10,7 @@
  *   NOTEBOOKLM_TEST_NOTEBOOK   notebook id/url to use (defaults to the active library notebook,
  *                              then to the first notebook on the account)
  *   NOTEBOOKLM_LIVE_WRITE=1    also exercise write RPCs (add/delete a text source, create/delete a note)
- *   NOTEBOOKLM_LIVE_GENERATE=<type>  also generate one artifact (e.g. quiz, flashcards, mind_map, report, data_table)
+ *   NOTEBOOKLM_LIVE_GENERATE=<type>  also generate one artifact (e.g. quiz, flashcards, mind_map, report, comic)
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
@@ -19,7 +19,7 @@ import { RPCClient, RPCError } from '../skills/notebooklm/scripts/rpc-client.ts'
 import { RPC } from '../skills/notebooklm/scripts/rpc-types.ts';
 import { NOTEBOOKLM_URL, USER_AGENT } from '../skills/notebooklm/scripts/constants.ts';
 import { getActiveNotebook, extractNotebookId } from '../skills/notebooklm/scripts/notebook-manager.ts';
-import { addSourceText, deleteSource, listSources, waitForSources } from '../skills/notebooklm/scripts/source-manager.ts';
+import { addSourceText, deleteSource, listSources, readySourceRefs, waitForSources } from '../skills/notebooklm/scripts/source-manager.ts';
 import { createNote, deleteNote, listNotes } from '../skills/notebooklm/scripts/notes-manager.ts';
 import { chat } from '../skills/notebooklm/scripts/chat.ts';
 import { ArtifactGenerator } from '../skills/notebooklm/scripts/artifact-generator.ts';
@@ -105,7 +105,7 @@ live('NotebookLM live: read endpoints', () => {
     const rows = await new ArtifactGenerator(rpc).list(notebookId);
     for (const r of rows) {
       expect(r.id).toMatch(/^[0-9a-f-]{36}$/);
-      expect(['audio', 'video', 'report', 'quiz', 'flashcards', 'mind_map', 'infographic', 'slide_deck', 'data_table']).toContain(r.type);
+      expect(['audio', 'video', 'report', 'quiz', 'flashcards', 'mind_map', 'infographic', 'slide_deck', 'comic']).toContain(r.type);
     }
   });
 
@@ -129,12 +129,12 @@ live('NotebookLM live: read endpoints', () => {
 
   test('chat (GenerateFreeFormStreamed) answers a question with citations', async () => {
     if (!notebookId) return;
-    const sources = (await listSources(rpc, notebookId)).filter((s) => s.status === 'ready');
-    if (sources.length === 0) return;
+    const refs = readySourceRefs(await listSources(rpc, notebookId));
+    if (refs.sourceIds.length === 0) return;
     const res = await chat({
       notebookId,
       question: 'In one sentence, what are these sources about?',
-      sourceIds: sources.map((s) => s.id),
+      ...refs,
       cookieMap,
       csrfToken: rpc.getCsrfToken(),
       sessionId: rpc.getSessionId(),
@@ -184,10 +184,10 @@ const generateType = process.env.NOTEBOOKLM_LIVE_GENERATE as ArtifactType | unde
     await rpc.init();
     const fromEnv = process.env.NOTEBOOKLM_TEST_NOTEBOOK;
     const notebookId = fromEnv ? extractNotebookId(fromEnv) : (await getActiveNotebook())!.id;
-    const sourceIds = (await listSources(rpc, notebookId)).filter((s) => s.status === 'ready').map((s) => s.id);
-    expect(sourceIds.length).toBeGreaterThan(0);
+    const refs = readySourceRefs(await listSources(rpc, notebookId));
+    expect(refs.sourceIds.length).toBeGreaterThan(0);
     const gen = new ArtifactGenerator(rpc);
-    const result = await gen.createAndWait({ type: generateType!, notebookId, sourceIds });
+    const result = await gen.createAndWait({ type: generateType!, notebookId, ...refs });
     expect(result.status).toBe('completed');
     expect(Boolean(result.downloadUrl || result.content)).toBe(true);
   }, 1_500_000);

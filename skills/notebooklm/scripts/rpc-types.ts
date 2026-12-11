@@ -57,9 +57,35 @@ export function templateBlock(): unknown[] {
 /**
  * Client-capability envelope sent as param 0 of CREATE_ARTIFACT. The web
  * client sends the full envelope (older captures used the shorter `[2]`).
+ * The trailing capability list grew from `[1, 4, 8, 2, 3, 6]` to the one below
+ * when Comics shipped (captured from the web client, Dec 2026).
  */
 export function artifactClientOptions(): unknown[] {
-  return [2, null, null, [1, null, null, null, null, null, null, null, null, null, [1]], [[1, 4, 8, 2, 3, 6]]];
+  return [2, null, null, [1, null, null, null, null, null, null, null, null, null, [1]], [[1, 25, 4, 8, 10, 14, 2, 3, 6]]];
+}
+
+/**
+ * Kind code of the note-backed sources Google introduced in Dec 2026 (text pasted
+ * in the web app is stored this way). They are listed at notebook[17] of
+ * GET_NOTEBOOK instead of notebook[1], and are referenced as `[id, kind]` in a
+ * different slot than classic sources — see the two ref builders below.
+ */
+export const NOTE_SOURCE_KIND = 2;
+
+/**
+ * Source reference inside a CREATE_ARTIFACT descriptor (descriptor[3] entries):
+ * classic source `[[id]]`, note-backed source `[null x6, [id, kind]]`.
+ */
+export function artifactSourceRef(sourceId: string, kind?: number): unknown[] {
+  return kind === undefined ? [[sourceId]] : [null, null, null, null, null, null, [sourceId, kind]];
+}
+
+/**
+ * Source reference in the chat request (params[0] entries):
+ * classic source `[[id]]`, note-backed source `[null, null, null, [id, kind]]`.
+ */
+export function chatSourceRef(sourceId: string, kind?: number): unknown[] {
+  return kind === undefined ? [[sourceId]] : [null, null, null, [sourceId, kind]];
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +103,7 @@ export const ARTIFACT_TYPE_CODE = {
   mind_map: 4,
   infographic: 7,
   slide_deck: 8,
-  data_table: 9,
+  comic: 12,
 } as const;
 
 /** Sub-variant at row[9][1][0] for type-code-4 artifacts. */
@@ -132,6 +158,11 @@ export const INFOGRAPHIC_STYLE = {
   kawaii: 10,
   scientific: 11,
 } as const;
+
+/** Comic options live at descriptor[38] as `[[instructions, language, style, null, null, null, format, length]]`. */
+export const COMIC_STYLE = { default: 6, watercolor: 1, kawaii: 2, fantasy: 3 } as const;
+export const COMIC_FORMAT = { landscape: 0, portrait: 1 } as const;
+export const COMIC_LENGTH = { one_page: 1, medium: 2, long: 3 } as const;
 
 /**
  * Report presets. The backend takes a free-text prompt plus a title/description

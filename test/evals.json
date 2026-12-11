@@ -52,18 +52,6 @@
     },
     {
       "id": 5,
-      "prompt": "Make a data table from my active notebook comparing the tools mentioned in the sources (name, purpose, license) and export it as CSV to ./out/tools.csv.",
-      "expected_output": "Runs `generate data_table --instructions \"...\" --output ./out/tools.csv`; the CSV has a header row and at least one data row.",
-      "files": [],
-      "expectations": [
-        "`generate data_table` was executed with `--instructions` describing the comparison",
-        "./out/tools.csv exists",
-        "The CSV's first line has at least two comma-separated header cells",
-        "The CSV has at least one row after the header"
-      ]
-    },
-    {
-      "id": 6,
       "prompt": "Create a note in my active notebook titled 'Eval note' with the content 'created by the notebooklm skill eval', then list the notes and show me it's there, then delete it.",
       "expected_output": "Runs `notes create`, `notes list` (note appears with the right title/content), then `notes delete <id>`.",
       "files": [],
@@ -72,6 +60,18 @@
         "`notes list` output includes the created note id with the correct content",
         "`notes delete` was executed with that note id",
         "The final message confirms creation, listing and deletion"
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Make a one-page kawaii comic from my active notebook that explains the main idea to beginners, and save it as ./out/comic.pdf.",
+      "expected_output": "Runs `generate comic --style kawaii --length one_page --instructions \"...\" --output ./out/comic.pdf`, waits for completion, and reports the saved path. The file is a PDF.",
+      "files": [],
+      "expectations": [
+        "`generate comic` (or `generate comics`) was executed with `--style kawaii --length one_page`",
+        "The command completed (status completed) rather than timing out",
+        "./out/comic.pdf exists and starts with %PDF",
+        "The final message reports the output path"
       ]
     }
   ]

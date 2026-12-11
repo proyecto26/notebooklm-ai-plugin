@@ -6,9 +6,12 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 
-import { formatCookieHeader } from './cookie-store.js';
+import { cookieHeaderForHost, formatCookieHeader } from './cookie-store.js';
 import { BATCHEXECUTE_URL, NOTEBOOKLM_ORIGIN, NOTEBOOKLM_URL, USER_AGENT, isNotebookLMAppUrl } from './constants.js';
 import { SIGNED_OUT_MESSAGE, SessionError, inspectAppShell, isAppShell, redactUrl, sessionErrorFor } from './session.js';
+
+/** A media request that receives no bytes for this long is abandoned. */
+const MEDIA_IDLE_TIMEOUT_MS = 120_000;
 
 /**
  * Extracts Set-Cookie values from a response and merges them into the cookie map.
@@ -350,39 +353,53 @@ export class RPCClient {
   async fetchMediaWithCookies(url: string, outputPath: string): Promise<void> {
     await mkdir(path.dirname(outputPath), { recursive: true });
 
-    // Strategy 1: Simple fetch with redirect: 'follow' (works for static images like infographics)
+    // Strategy 1: Simple fetch with redirect: 'follow' (works for static images like infographics).
+    // Bounded by the same idle timeout as strategy 2: a stall aborts it and falls through.
+    const abort = new AbortController();
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => abort.abort(), MEDIA_IDLE_TIMEOUT_MS);
+    };
     try {
+      armIdle();
       const simpleRes = await fetch(url, {
         headers: { 'User-Agent': USER_AGENT, 'Referer': NOTEBOOKLM_URL },
         redirect: 'follow',
+        signal: abort.signal,
       });
       const ct = simpleRes.headers.get('content-type') ?? '';
       if (simpleRes.ok && !ct.includes('text/html') && simpleRes.body) {
         const nodeStream = Readable.fromWeb(simpleRes.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+        nodeStream.on('data', armIdle);
         const fileStream = createWriteStream(outputPath);
-        await pipeline(nodeStream, fileStream);
+        await pipeline(nodeStream, fileStream, { signal: abort.signal });
         return;
       }
-    } catch { /* fall through to strategy 2 */ }
-
-    const googleCookieHeader = formatCookieHeader(this.cookieMap);
+      await simpleRes.body?.cancel().catch(() => {});
+    } catch { /* fall through to strategy 2 */ } finally {
+      clearTimeout(idle);
+    }
 
     // Use Node's native https module for media downloads.
     // Bun/Node fetch has issues with Google's media redirect chain
     // (lh3.googleusercontent.com -> lh3.google.com/rd-notebooklm -> googlevideo.com).
     // Native https.request follows redirects correctly when we re-attach cookies.
+    // Cookies are chosen per hop (see cookieHeaderForHost): the app-host OSID
+    // cookies must not reach the media hosts or the chain never resolves.
     const downloadWithNode = (downloadUrl: string, maxRedirects = 10): Promise<void> => {
       return new Promise((resolve, reject) => {
         const doRequest = (reqUrl: string, redirectsLeft: number) => {
           const parsed = new URL(reqUrl);
           const mod = parsed.protocol === 'https:' ? https : http;
+          const cookie = cookieHeaderForHost(this.cookieMap, parsed.hostname);
 
           const req = mod.request(
             reqUrl,
             {
               method: 'GET',
               headers: {
-                'Cookie': googleCookieHeader,
+                ...(cookie ? { 'Cookie': cookie } : {}),
                 'User-Agent': USER_AGENT,
                 'Referer': NOTEBOOKLM_URL,
               },
@@ -422,14 +439,14 @@ export class RPCClient {
                 return;
               }
 
-              // Stream to file
-              const fileStream = createWriteStream(outputPath);
-              res.pipe(fileStream);
-              fileStream.on('finish', () => resolve());
-              fileStream.on('error', (err) => reject(err));
-              res.on('error', (err) => reject(err));
+              // Stream to file. pipeline() closes the file when the response errors
+              // (e.g. the idle timeout destroys the request mid-body).
+              pipeline(res, createWriteStream(outputPath)).then(resolve, reject);
             },
           );
+          req.setTimeout(MEDIA_IDLE_TIMEOUT_MS, () => {
+            req.destroy(new Error(`Media download stalled for ${MEDIA_IDLE_TIMEOUT_MS / 1000}s — ${parsed.hostname}`));
+          });
           req.on('error', (err) => reject(err));
           req.end();
         };

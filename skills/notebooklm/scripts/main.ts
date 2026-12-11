@@ -9,7 +9,7 @@ import { resolveOutputDir } from './paths.js';
 import { notebookUrl } from './constants.js';
 import { RPCClient } from './rpc-client.js';
 import { SessionError } from './session.js';
-import { RPC } from './rpc-types.js';
+import { RPC, COMIC_FORMAT, COMIC_LENGTH, COMIC_STYLE } from './rpc-types.js';
 import { ArtifactGenerator } from './artifact-generator.js';
 import {
   addNotebook,
@@ -24,6 +24,7 @@ import {
 import { chat, getLastConversationId } from './chat.js';
 import {
   listSources,
+  readySourceRefs,
   addSourceUrl,
   addSourceYouTube,
   addSourceText,
@@ -338,15 +339,16 @@ async function handleNotebooks(parsed: ParsedArgs): Promise<void> {
 }
 
 async function handleGenerate(parsed: ParsedArgs): Promise<void> {
-  const type = parsed.subcommand as ArtifactType | undefined;
+  // "comics" is what the Studio tile is called; accept it as an alias.
+  const type = (parsed.subcommand === 'comics' ? 'comic' : parsed.subcommand) as ArtifactType | undefined;
   if (!type) {
-    errorOutput('Usage: generate <type> [options]\nTypes: audio, video, report, quiz, flashcards, mind_map, infographic, slide_deck, data_table');
+    errorOutput('Usage: generate <type> [options]\nTypes: audio, video, report, quiz, flashcards, mind_map, infographic, slide_deck, comic');
     process.exit(1);
   }
 
   const validTypes: ArtifactType[] = [
     'audio', 'video', 'report', 'quiz', 'flashcards',
-    'mind_map', 'infographic', 'slide_deck', 'data_table',
+    'mind_map', 'infographic', 'slide_deck', 'comic',
   ];
   if (!validTypes.includes(type)) {
     errorOutput(`Unknown artifact type: ${type}\nValid types: ${validTypes.join(', ')}`);
@@ -354,6 +356,15 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
   }
 
   const isJson = parsed.flags.json === true;
+
+  if (type === 'comic') {
+    const problem = validateComicFlags(parsed.flags);
+    if (problem) {
+      if (isJson) jsonOutput({ error: problem });
+      else errorOutput(problem);
+      process.exit(1);
+    }
+  }
 
   // Resolve notebook
   let notebookId: string;
@@ -390,7 +401,7 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
 
   // Fetch ready sources via GET_NOTEBOOK
   if (!isJson) textOutput('Fetching notebook sources...');
-  const sourceIds = await fetchReadySourceIds(rpc, notebookId, isJson);
+  const { sourceIds, sourceKinds } = await fetchReadySources(rpc, notebookId, isJson);
 
   // Build artifact config — only assign format/length flags to the matching type
   const formatFlag = parsed.flags.format as string | undefined;
@@ -400,6 +411,7 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
     type,
     notebookId,
     sourceIds,
+    sourceKinds,
     instructions: parsed.flags.instructions as string | undefined,
     language: (parsed.flags.language as string) ?? 'en',
     audioFormat: type === 'audio' ? formatFlag as ArtifactConfig['audioFormat'] : undefined,
@@ -414,6 +426,9 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
     infographicOrientation: parsed.flags.orientation as ArtifactConfig['infographicOrientation'],
     infographicDetail: parsed.flags.detail as ArtifactConfig['infographicDetail'],
     infographicStyle: type === 'infographic' ? parsed.flags.style as ArtifactConfig['infographicStyle'] : undefined,
+    comicStyle: type === 'comic' ? parsed.flags.style as ArtifactConfig['comicStyle'] : undefined,
+    comicFormat: type === 'comic' ? formatFlag as ArtifactConfig['comicFormat'] : undefined,
+    comicLength: type === 'comic' ? lengthFlag as ArtifactConfig['comicLength'] : undefined,
     reportFormat: type === 'report' ? normalizeReportFormat(formatFlag) : undefined,
     reportPrompt: type === 'report' ? parsed.flags.prompt as string | undefined : undefined,
   };
@@ -443,7 +458,12 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
       textOutput(`  Type:   ${result.type}`);
       textOutput(`  Status: ${result.status}`);
       if (result.title) textOutput(`  Title:  ${result.title}`);
-      if (result.filePath) textOutput(`  File:   ${result.filePath}`);
+      if (result.filePaths && result.filePaths.length > 1) {
+        textOutput(`  Files:  ${result.filePaths.length} pages`);
+        for (const f of result.filePaths) textOutput(`          ${f}`);
+      } else if (result.filePath) {
+        textOutput(`  File:   ${result.filePath}`);
+      }
       if (result.downloadUrl) textOutput(`  URL:    ${result.downloadUrl}`);
       if (result.alternateUrl) textOutput(`  Alt:    ${result.alternateUrl}`);
       if (result.downloadError) {
@@ -481,7 +501,7 @@ async function handleGenerate(parsed: ParsedArgs): Promise<void> {
 async function resolveNotebookAndRpc(
   parsed: ParsedArgs,
   isJson: boolean,
-): Promise<{ notebookId: string; rpc: RPCClient; sourceIds: string[] }> {
+): Promise<{ notebookId: string; rpc: RPCClient; sourceIds: string[]; sourceKinds: Record<string, number> }> {
   // 1. Resolve notebook ID
   let notebookId: string;
   const notebookFlag = parsed.flags.notebook as string | undefined;
@@ -517,9 +537,9 @@ async function resolveNotebookAndRpc(
   await rpc.init();
 
   // 4. Fetch source IDs for the notebook
-  const sourceIds = await fetchReadySourceIds(rpc, notebookId, isJson);
+  const { sourceIds, sourceKinds } = await fetchReadySources(rpc, notebookId, isJson);
 
-  return { notebookId, rpc, sourceIds };
+  return { notebookId, rpc, sourceIds, sourceKinds };
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +584,7 @@ async function handleChat(parsed: ParsedArgs): Promise<void> {
     process.exit(1);
   }
 
-  const { notebookId, rpc, sourceIds } = await resolveNotebookAndRpc(parsed, isJson);
+  const { notebookId, rpc, sourceIds, sourceKinds } = await resolveNotebookAndRpc(parsed, isJson);
   const conversationId = parsed.flags['conversation-id'] as string | undefined;
 
   if (!isJson) textOutput(`\nSending question to notebook ${notebookId}...`);
@@ -574,6 +594,7 @@ async function handleChat(parsed: ParsedArgs): Promise<void> {
       notebookId,
       question,
       sourceIds,
+      sourceKinds,
       conversationId,
       cookieMap: rpc.getCookieMap(),
       csrfToken: rpc.getCsrfToken(),
@@ -944,7 +965,7 @@ async function handleNotes(parsed: ParsedArgs): Promise<void> {
         } else {
           textOutput(`\nNotes (${notes.length}):\n`);
           for (const note of notes) {
-            textOutput(`  ${note.id}`);
+            textOutput(`  ${note.id}${note.isSource ? '  (used as a source)' : ''}`);
             if (note.title) textOutput(`    Title: ${note.title}`);
             if (note.content) textOutput(`    Content: ${note.content.slice(0, 100)}${note.content.length > 100 ? '...' : ''}`);
             textOutput('');
@@ -1075,16 +1096,23 @@ async function handleNotes(parsed: ParsedArgs): Promise<void> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Returns the ids of the notebook's sources that are ready to be used. */
-async function fetchReadySourceIds(rpc: RPCClient, notebookId: string, isJson: boolean): Promise<string[]> {
+/**
+ * Returns the notebook's ready sources: their ids, plus the kind code of the
+ * note-backed ones (requests reference those differently from classic sources).
+ */
+async function fetchReadySources(
+  rpc: RPCClient,
+  notebookId: string,
+  isJson: boolean,
+): Promise<{ sourceIds: string[]; sourceKinds: Record<string, number> }> {
   try {
     const sources = await listSources(rpc, notebookId);
-    const ready = sources.filter((s) => s.status === 'ready').map((s) => s.id);
+    const refs = readySourceRefs(sources);
     if (!isJson) {
-      const skipped = sources.length - ready.length;
-      textOutput(`Found ${ready.length} ready source(s)${skipped ? ` (${skipped} still processing/errored)` : ''}`);
+      const skipped = sources.length - refs.sourceIds.length;
+      textOutput(`Found ${refs.sourceIds.length} ready source(s)${skipped ? ` (${skipped} still processing/errored)` : ''}`);
     }
-    return ready;
+    return refs;
   } catch (err) {
     throw new Error(`Could not fetch the notebook's sources: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1100,6 +1128,23 @@ function normalizeReportFormat(flag: string | undefined): ArtifactConfig['report
     custom: 'custom',
   };
   return map[flag] ?? 'briefing';
+}
+
+/** Returns an error message when a comic flag has a value the backend has no code for. */
+function validateComicFlags(flags: Record<string, unknown>): string | undefined {
+  const checks: Array<[string, Record<string, number>]> = [
+    ['style', COMIC_STYLE],
+    ['format', COMIC_FORMAT],
+    ['length', COMIC_LENGTH],
+  ];
+  for (const [flag, allowed] of checks) {
+    const value = flags[flag];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || !Object.hasOwn(allowed, value)) {
+      return `Invalid --${flag} for comic: ${String(value)}. Valid values: ${Object.keys(allowed).join(', ')}`;
+    }
+  }
+  return undefined;
 }
 
 /** Builds an output file path based on artifact type and optional user override. */
@@ -1119,8 +1164,8 @@ function resolveOutputPath(type: ArtifactType, userPath?: string): string {
     flashcards: '.html',
     mind_map: '.json',
     infographic: '.png',
+    comic: '.pdf',
     slide_deck: '.pptx',
-    data_table: '.csv',
   };
 
   const ext = extensions[type] ?? '.txt';
@@ -1185,8 +1230,11 @@ Generate options:
   Quiz/Flashcards: --difficulty easy|medium|hard  --quantity fewer|standard|more
   Infographic: --orientation landscape|portrait|square  --detail concise|standard|detailed
                --style auto|sketch_note|professional|bento_grid|editorial|instructional|bricks|clay|anime|kawaii|scientific
+  Comic:    --style default|watercolor|kawaii|fantasy  --format landscape|portrait
+            --length one_page|medium|long
+            (saved as PDF; an --output path ending in .png saves the page images instead)
   Report:   --format briefing|study_guide|blog_post|custom  [--prompt "custom prompt"]
-  Mind map: JSON tree; Data table: CSV
+  Mind map: JSON tree
 
 Common options:
   --notebook <url|id>      Notebook URL or library ID (defaults to active)

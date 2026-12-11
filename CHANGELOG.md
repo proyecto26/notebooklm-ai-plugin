@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.2.0 — 2026-12-11
+
+Wire shapes below were captured from the `notebook.google.com` web client on 2026-12-11 and
+verified against a live notebook.
+
+### Added
+- **Comics.** `generate comic` (alias `comics`) creates the new Studio "Comics" artifact:
+  `--style default|watercolor|kawaii|fantasy`, `--format landscape|portrait`,
+  `--length one_page|medium|long`, plus `--instructions` and `--language`. Saves the PDF of the
+  whole comic by default; an `--output` path ending in `.png` saves the page images
+  (`name-1.png`, `name-2.png`, … when there are several pages). Invalid comic flag values are
+  rejected before any request is sent. `artifacts list` reports comics as `comic` (they used to
+  show up as `report`).
+
+### Fixed
+- **Text pasted in the web app is a source again.** Google now stores it as a note-backed source,
+  listed at a new position of the notebook response and referenced as `[id, kind]` in requests.
+  The skill saw such notebooks as having 0 sources, so `generate` failed with `INVALID_ARGUMENT`
+  and `chat` ran without them. `sources list`, `generate` (all types) and `chat` now include them;
+  classic sources (URLs, files, YouTube, text added through this skill) are unchanged.
+- **Media downloads no longer loop or 403.** The notebook-host `OSID` cookies were sent to Google's
+  media hosts, which made `lh3.google.com` redirect through sign-in forever and the PDF export host
+  answer 403. Cookies are now chosen per redirect hop, close to how a browser scopes them: only
+  `google.com` hosts receive account cookies, and never the `OSID` pair or `__Host-` cookies. A
+  stalled download times out after 120 s instead of hanging.
+
+- **Plain notes are no longer mistaken for sources.** The same list that holds pasted text holds
+  every note; only the ones flagged as sources are used. `notes list` marks those with
+  `(used as a source)`.
+
+### Changed
+- `CREATE_ARTIFACT` sends the web client's current capability list.
+
+### Removed
+- **Data tables.** Gemini Notebook's Studio panel no longer offers Data Table and the service
+  rejects the request with `INVALID_ARGUMENT` (checked 2026-12-11; 1.1.1 fails the same way), so
+  `generate data_table` and its CSV export are gone. Ask for a table with `chat` instead. A data
+  table that still exists in an old notebook is listed by `artifacts list` as `report`.
+
+### Known issues
+- **Sessions can expire within hours**, not weeks. Run `login --force` when a command reports
+  `Not signed in`.
+- `notebooks remote` does not count text pasted in the web app as a source.
+
 ## 1.1.1 — 2026-11-04
 
 ### Fixed
